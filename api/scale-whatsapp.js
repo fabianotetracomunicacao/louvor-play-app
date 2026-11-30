@@ -34,35 +34,111 @@ function formatDate(setlist) {
     return setlist.service_time ? day + ' às ' + setlist.service_time.slice(0, 5) : day;
 }
 
-function inviteContent(scale, musician, setlist, songs) {
-    const values = [
-        musician.name || musician.full_name || 'Músico(a)',
-        setlist.title || setlist.name || 'Culto',
+function templateText(value) {
+    return value.replace(/\s+/g, ' ').trim();
+}
+
+function musicianName(musician) {
+    return templateText(musician.name || musician.full_name || '').slice(0, 120) || 'Músico(a)';
+}
+
+function eventDetails(setlist) {
+    return [
+        templateText(setlist.name || setlist.title || '').slice(0, 120) || 'Culto',
         formatDate(setlist),
-        scale.role || 'Músico(a)',
-    ].map(value => value.replace(/\s+/g, ' ').trim().slice(0, 120));
+    ];
+}
+
+function templateContent(name, values, buttons = []) {
+    return {
+        type: 'TEMPLATE',
+        attachments: [{
+            template: {
+                name,
+                language: { policy: 'deterministic', code: process.env.OMNI_SCALE_TEMPLATE_LANGUAGE || 'pt_BR' },
+                components: [
+                    { type: 'body', parameters: values.map(text => ({ type: 'text', text })) },
+                    ...buttons.map((button, index) => ({
+                        type: 'button', sub_type: 'quick_reply', index: String(index),
+                        parameters: [{ type: 'payload', payload: button.id }],
+                    })),
+                ],
+            },
+        }],
+    };
+}
+
+async function loadSongs(supabase, setlistId) {
+    const songs = [];
+    const pageSize = 200;
+    for (let offset = 0; ; offset += pageSize) {
+        const { data, error } = await supabase.from('setlist_items')
+            .select('song:songs(title,artist)').eq('setlist_id', setlistId)
+            .not('song_id', 'is', null).order('position').order('id')
+            .range(offset, offset + pageSize - 1);
+        if (error) throw error;
+        for (const { song } of data) {
+            const title = templateText(song?.title || '');
+            if (!title) continue;
+            const artist = templateText(song.artist || '');
+            songs.push((songs.length + 1) + '. ' + title + (artist ? ' (' + artist + ')' : ''));
+        }
+        if (data.length < pageSize) return songs;
+    }
+}
+
+function repertoireParts(songs, limit) {
+    if (!songs.length) return ['Nenhuma música cadastrada.'];
+
+    const parts = [];
+    let current = '';
+    for (const song of songs) {
+        const next = current ? current + ' • ' + song : song;
+        if (next.length <= limit) {
+            current = next;
+            continue;
+        }
+        if (current) parts.push(current);
+        let entry = song;
+        while (entry.length > limit) {
+            let cut = limit;
+            if (/[\uD800-\uDBFF]/.test(entry[cut - 1])) cut--;
+            parts.push(entry.slice(0, cut));
+            entry = entry.slice(cut);
+        }
+        current = entry;
+    }
+    if (current) parts.push(current);
+    return parts;
+}
+
+function repertoireMessages(name, values, setlist, songs, buttons) {
+    // Leave room for the fixed, approved text and each personalized field.
+    const limit = 1024 - 240 - values.reduce((size, value) => size + value.length, 0);
+    const [first, ...remaining] = repertoireParts(songs, limit);
+    const continuation = process.env.OMNI_REPERTOIRE_CONTINUATION_TEMPLATE;
+    if (remaining.length && !continuation) return null;
+
+    return [
+        templateContent(name, [...values, first], buttons),
+        ...remaining.map((part, index) =>
+            templateContent(continuation, [...eventDetails(setlist), (index + 2) + '/' + (remaining.length + 1), part])),
+    ];
+}
+
+function inviteMessages(scale, musician, setlist, songs) {
+    const values = [musicianName(musician), ...eventDetails(setlist), templateText(scale.role || '').slice(0, 120) || 'Músico(a)'];
     const buttons = [
         { id: 'scale_confirm:' + scale.id, title: 'Confirmar presença' },
         { id: 'scale_decline:' + scale.id, title: 'Não poderei tocar' },
     ];
 
+    if (process.env.OMNI_SCALE_REPERTOIRE_TEMPLATE) {
+        const messages = repertoireMessages(process.env.OMNI_SCALE_REPERTOIRE_TEMPLATE, values, setlist, songs, buttons);
+        if (messages) return messages;
+    }
     if (process.env.OMNI_SCALE_TEMPLATE) {
-        return {
-            type: 'TEMPLATE',
-            attachments: [{
-                template: {
-                    name: process.env.OMNI_SCALE_TEMPLATE,
-                    language: { policy: 'deterministic', code: process.env.OMNI_SCALE_TEMPLATE_LANGUAGE || 'pt_BR' },
-                    components: [
-                        { type: 'body', parameters: values.map(text => ({ type: 'text', text })) },
-                        ...buttons.map((button, index) => ({
-                            type: 'button', sub_type: 'quick_reply', index: String(index),
-                            parameters: [{ type: 'payload', payload: button.id }],
-                        })),
-                    ],
-                },
-            }],
-        };
+        return [templateContent(process.env.OMNI_SCALE_TEMPLATE, values, buttons)];
     }
 
     const [name, title, date, role] = values;
@@ -71,13 +147,23 @@ function inviteContent(scale, musician, setlist, songs) {
     const instructions = '\n\nToque em uma opção abaixo ou cite esta mensagem e responda 1 para confirmar ou 2 para recusar.';
     const repertoire = songs.length ? '\n\n🎶 *Repertório:*\n' + songs.join('\n') : '';
     const maxRepertoire = 1024 - intro.length - instructions.length;
-    return {
+    return [{
         type: 'INTERACTIVE_BUTTON',
         body: { message: intro + repertoire.slice(0, maxRepertoire) + instructions },
         attachments: buttons,
-    };
+    }];
 }
 
+async function sendRemainingParts(phone, messages) {
+    for (const content of messages) {
+        const result = await sendOmniMessage(phone, content);
+        if (!result.messageId) {
+            console.warn('[omni send] Repertoire continuation not accepted', result.error);
+            return false;
+        }
+    }
+    return true;
+}
 async function claimSend(supabase, id, status, column) {
     const claimedAt = new Date().toISOString();
     const { data, error } = await supabase.from('setlist_scales').update({ [column]: claimedAt })
@@ -97,18 +183,14 @@ async function sendInvite(supabase, scale, musician, setlist, respond) {
     if (!phone) return respond({ skipped: true, reason: 'missing_phone' });
     if (scale.status !== 'PENDING') return respond({ skipped: true, reason: 'already_answered' });
 
-    const { data: items, error: itemsError } = await supabase.from('setlist_items')
-        .select('song:songs(title,artist)').eq('setlist_id', scale.setlist_id)
-        .order('position').limit(30);
-    if (itemsError) console.warn('[omni send] Repertoire unavailable', itemsError.code);
-    const songs = (items || []).filter(item => item.song?.title)
-        .map(({ song }, index) => (index + 1) + '. ' + song.title + (song.artist ? ' (' + song.artist + ')' : ''));
+    const songs = await loadSongs(supabase, scale.setlist_id);
+    const [message, ...remaining] = inviteMessages(scale, musician, setlist, songs);
 
     const claimColumn = 'whatsapp_omni_invite_claimed_at';
     const claim = await claimSend(supabase, scale.id, 'PENDING', claimColumn);
     if (!claim) return respond({ skipped: true, reason: 'already_requested' });
 
-    const result = await sendOmniMessage(phone, inviteContent(scale, musician, setlist, songs));
+    const result = await sendOmniMessage(phone, message);
     if (!result.messageId) {
         if (result.retryable) await releaseClaim(supabase, scale.id, claimColumn, claim);
         console.warn('[omni send] Invitation not accepted', result.error);
@@ -123,6 +205,8 @@ async function sendInvite(supabase, scale, musician, setlist, respond) {
     const { error: statusError } = await supabase.from('setlist_scales')
         .update({ whatsapp_status: 'SENT' }).eq('id', scale.id).eq('status', 'PENDING');
     if (statusError) throw statusError;
+    const repertoireComplete = await sendRemainingParts(phone, remaining);
+    if (!repertoireComplete) return respond({ success: true, partial: true });
     return respond({ success: true });
 }
 
@@ -149,6 +233,64 @@ async function sendDeclineAlert(supabase, scale, musician, setlist, respond) {
     return respond({ success: true });
 }
 
+async function sendRepertoireUpdate(supabase, setlist, revision, respond) {
+    const template = process.env.OMNI_SETLIST_UPDATE_TEMPLATE;
+    if (!template) return respond({ skipped: true });
+    if (setlist.whatsapp_repertoire_revision !== revision) return respond({ skipped: true, reason: 'stale_revision' });
+
+    const [{ data: recipients, error }, songs] = await Promise.all([
+        supabase.from('setlist_scales').select('id,user_id,whatsapp_omni_repertoire_revision')
+            .eq('setlist_id', setlist.id).eq('status', 'CONFIRMED'),
+        loadSongs(supabase, setlist.id),
+    ]);
+    if (error) throw error;
+
+    const current = await findRow(supabase, 'setlists', 'whatsapp_repertoire_revision', setlist.id);
+    if (current?.whatsapp_repertoire_revision !== revision) return respond({ skipped: true, reason: 'stale_revision' });
+
+    let sent = 0;
+    let failures = 0;
+    for (let offset = 0; offset < recipients.length; offset += 8) {
+        const outcomes = await Promise.allSettled(recipients.slice(offset, offset + 8).map(async recipient => {
+            const previous = recipient.whatsapp_omni_repertoire_revision;
+            if (previous === revision) return 'skipped';
+
+            const musician = await findRow(supabase, 'profiles', 'name,full_name,phone,whatsapp', recipient.user_id);
+            const phone = normalizePhone(musician?.whatsapp) || normalizePhone(musician?.phone);
+            if (!phone) return 'skipped';
+
+            const messages = repertoireMessages(template, [musicianName(musician), ...eventDetails(setlist)], setlist, songs);
+            if (!messages) return 'failed';
+
+            const column = 'whatsapp_omni_repertoire_revision';
+            const claim = supabase.from('setlist_scales').update({ [column]: revision })
+                .eq('id', recipient.id).eq('status', 'CONFIRMED');
+            const { data, error: claimError } = await (previous ? claim.eq(column, previous) : claim.is(column, null))
+                .select('id').maybeSingle();
+            if (claimError) throw claimError;
+            if (!data) return 'skipped';
+
+            const [message, ...remaining] = messages;
+            const result = await sendOmniMessage(phone, message);
+            if (!result.messageId) {
+                if (result.retryable) {
+                    const { error: releaseError } = await supabase.from('setlist_scales')
+                        .update({ [column]: previous }).eq('id', recipient.id).eq(column, revision);
+                    if (releaseError) throw releaseError;
+                }
+                console.warn('[omni send] Setlist update not accepted', result.error);
+                return 'failed';
+            }
+            return await sendRemainingParts(phone, remaining) ? 'sent' : 'failed';
+        }));
+        for (const outcome of outcomes) {
+            if (outcome.status === 'rejected' || outcome.value === 'failed') failures++;
+            else if (outcome.value === 'sent') sent++;
+        }
+    }
+    return respond({ sent, failures }, failures ? 502 : 200);
+}
+
 export default {
     async fetch(request) {
         const origin = request.headers.get('origin');
@@ -171,11 +313,20 @@ export default {
         const { data: auth, error: authError } = await supabase.auth.getUser(token);
         if (authError || !auth.user) return respond({ error: 'authentication_required' }, 401);
         const body = await request.json().catch(() => null);
-        if (!scaleIdPattern.test(body?.scaleId || '') || !['invite', 'decline'].includes(body?.action)) {
-            return respond({ error: 'invalid_scale_request' }, 400);
-        }
+        const repertoire = body?.action === 'repertoire';
+        const valid = repertoire
+            ? scaleIdPattern.test(body.setlistId || '') && scaleIdPattern.test(body.revision || '')
+            : ['invite', 'decline'].includes(body?.action) && scaleIdPattern.test(body.scaleId || '');
+        if (!valid) return respond({ error: 'invalid_scale_request' }, 400);
 
         try {
+            if (repertoire) {
+                const setlist = await findRow(supabase, 'setlists', 'id,created_by,playlist_id,is_collaborative,title,name,date,service_time,whatsapp_repertoire_revision', body.setlistId);
+                if (!setlist) return respond({ error: 'scale_not_found' }, 404);
+                if (!(await canSendInvite(supabase, setlist, auth.user.id))) return respond({ error: 'forbidden' }, 403);
+                return await sendRepertoireUpdate(supabase, setlist, body.revision, respond);
+            }
+
             const scale = await findRow(supabase, 'setlist_scales', 'id,setlist_id,user_id,role,status', body.scaleId);
             if (!scale) return respond({ error: 'scale_not_found' }, 404);
             const setlist = await findRow(supabase, 'setlists', 'id,created_by,playlist_id,is_collaborative,title,name,date,service_time', scale.setlist_id);

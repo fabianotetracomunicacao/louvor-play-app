@@ -3042,56 +3042,59 @@ export async function updateSetlist(setlistId, setlistData) {
         is_collaborative: setlistData.isCollaborative
     };
 
-    // 1. Update Header
-    let { error: headerError } = await supabase
-        .from('setlists')
-        .update(headerPayload)
-        .eq('id', setlistId);
+    const items = (setlistData.items || []).map(item => ({
+        setlist_id: setlistId,
+        song_id: item.songId || null,
+        position: item.position,
+        usage_type: item.usage_type || item.usage || 'song',
+        media_content: item.media_content || null
+    }));
 
-    if (isMissingColumnError(headerError, 'service_time')) {
-        const fallbackPayload = { ...headerPayload };
-        delete fallbackPayload.service_time;
-        const fallback = await supabase
-            .from('setlists')
-            .update(fallbackPayload)
-            .eq('id', setlistId);
-        headerError = fallback.error;
-    }
+    const { data: revision, error } = await supabase.rpc('save_setlist_repertoire', {
+        p_setlist_id: setlistId,
+        p_header: headerPayload,
+        p_items: items
+    });
 
-    if (headerError) throw headerError;
-
-    // 2. Update Items (Full Replace Strategy for simplicity and order guarantee)
-    // First, delete all existing items
-    const { error: deleteError } = await supabase
-        .from('setlist_items')
-        .delete()
-        .eq('setlist_id', setlistId);
-
-    if (deleteError) throw deleteError;
-
-    // Second, insert new items
-    if (setlistData.items && setlistData.items.length > 0) {
-        const itemsPayload = setlistData.items.map(item => ({
-            setlist_id: setlistId,
-            song_id: item.songId || null,
-            position: item.position,
-            usage_type: item.usage_type || item.usage || 'song',
-            media_content: item.media_content || null
-        }));
-
-        const { error: insertError } = await supabase
-            .from('setlist_items')
-            .insert(itemsPayload);
-
-        if (insertError) throw insertError;
+    // Older installations can still edit setlists before the migration is applied.
+    if (error?.code === 'PGRST202') {
+        await saveSetlistLegacy(setlistId, headerPayload, items);
+    } else if (error) {
+        throw error;
     }
 
     if (setlistData.playlist_id) {
-        removeFromCache(`setlists_${setlistData.playlist_id} `);
-        removeFromCache(`playlist_details_${setlistData.playlist_id} `);
+        removeFromCache('setlists_' + setlistData.playlist_id);
+        removeFromCache('playlist_details_' + setlistData.playlist_id);
+    }
+
+    if (revision) {
+        try {
+            await WhatsAppService.sendRepertoireUpdate(setlistId, revision);
+        } catch (error) {
+            console.warn('[WhatsApp] Falha ao solicitar aviso da setlist:', error.message);
+        }
     }
 
     return true;
+}
+
+async function saveSetlistLegacy(setlistId, header, items) {
+    let { error: headerError } = await supabase.from('setlists').update(header).eq('id', setlistId);
+
+    if (isMissingColumnError(headerError, 'service_time')) {
+        const fallback = { ...header };
+        delete fallback.service_time;
+        ({ error: headerError } = await supabase.from('setlists').update(fallback).eq('id', setlistId));
+    }
+    if (headerError) throw headerError;
+
+    const { error: deleteError } = await supabase.from('setlist_items').delete().eq('setlist_id', setlistId);
+    if (deleteError) throw deleteError;
+    if (!items.length) return;
+
+    const { error: insertError } = await supabase.from('setlist_items').insert(items);
+    if (insertError) throw insertError;
 }
 
 export async function updateSongOriginalKey(songId, newKey, newContent) {

@@ -10,7 +10,7 @@ export const normalizePhone = (phone) => {
     return digits;
 };
 
-async function requestScaleWhatsApp(scaleId, action) {
+async function requestScaleWhatsApp(body) {
     const { data, error } = await supabase.auth.getSession();
     if (error || !data?.session?.access_token) throw new Error('Sessão indisponível');
 
@@ -23,7 +23,7 @@ async function requestScaleWhatsApp(scaleId, action) {
             Authorization: 'Bearer ' + data.session.access_token,
             'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ scaleId, action }),
+        body: JSON.stringify(body),
     });
     const result = await response.json().catch(() => null);
     if (!response.ok) throw new Error(result?.error || 'Falha ao solicitar envio');
@@ -32,7 +32,11 @@ async function requestScaleWhatsApp(scaleId, action) {
 
 export const WhatsAppService = {
     sendScaleConfirmation({ scaleId }) {
-        return requestScaleWhatsApp(scaleId, 'invite');
+        return requestScaleWhatsApp({ scaleId, action: 'invite' });
+    },
+
+    sendRepertoireUpdate(setlistId, revision) {
+        return requestScaleWhatsApp({ setlistId, revision, action: 'repertoire' });
     },
 
     async updateScaleStatus(scaleId, status, declineReason = '') {
@@ -67,7 +71,7 @@ export const WhatsAppService = {
                 });
                 if (notificationError) console.warn('[WhatsApp] Falha ao criar a notificação', notificationError.code);
             }
-            requestScaleWhatsApp(scaleId, 'decline')
+            requestScaleWhatsApp({ scaleId, action: 'decline' })
                 .catch(err => console.warn('[WhatsApp] Falha ao solicitar aviso:', err.message));
         }
 

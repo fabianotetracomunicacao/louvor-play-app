@@ -57,7 +57,7 @@ describe('envio de escala pelo Omni', () => {
         vi.stubEnv('OMNI_CHANNEL_ID', 'test-channel');
         vi.stubEnv('OMNI_SECRET_KEY', 'fake-omni-key');
         vi.stubEnv('OMNI_SCALE_TEMPLATE', '');
-        vi.stubEnv('OMNI_SCALE_REPERTOIRE_TEMPLATE', '');
+        vi.stubEnv('OMNI_SCALE_REPERTOIRE_TEMPLATE', 'louvorplay_confirmacao_escala_v2');
         vi.stubEnv('OMNI_SETLIST_UPDATE_TEMPLATE', '');
         vi.stubEnv('OMNI_REPERTOIRE_CONTINUATION_TEMPLATE', '');
         vi.stubEnv('VITE_SUPABASE_URL', 'https://supabase.test');
@@ -79,11 +79,15 @@ describe('envio de escala pelo Omni', () => {
             body: {
                 recipient: { identifier: '5549999990000' },
                 content: {
-                    type: 'INTERACTIVE_BUTTON',
-                    attachments: [
-                        { id: 'scale_confirm:' + scaleId, title: 'Confirmar presença' },
-                        { id: 'scale_decline:' + scaleId, title: 'Não poderei tocar' },
-                    ],
+                    type: 'TEMPLATE',
+                    attachments: [{ template: {
+                        name: 'louvorplay_confirmacao_escala_v2',
+                        components: [
+                            expect.objectContaining({ type: 'body' }),
+                            expect.objectContaining({ sub_type: 'quick_reply', parameters: [{ type: 'payload', payload: 'scale_confirm:' + scaleId }] }),
+                            expect.objectContaining({ sub_type: 'quick_reply', parameters: [{ type: 'payload', payload: 'scale_decline:' + scaleId }] }),
+                        ],
+                    } }],
                 },
             },
         });
@@ -108,24 +112,13 @@ describe('envio de escala pelo Omni', () => {
         expect(sends[0].body.recipient.identifier).toBe('5544999990000');
     });
 
-    it('envia um template aprovado quando configurado', async () => {
+    it('recusa o envio sem o template com repertório, mesmo com o modelo antigo configurado', async () => {
         vi.stubEnv('OMNI_SCALE_TEMPLATE', 'louvorplay_confirmacao_escala');
-        const { response, sends } = await runSend();
-        expect(response.status).toBe(200);
-        expect(sends[0].body.content).toMatchObject({
-            type: 'TEMPLATE',
-            attachments: [{
-                template: {
-                    name: 'louvorplay_confirmacao_escala',
-                    language: { code: 'pt_BR', policy: 'deterministic' },
-                    components: [
-                        { type: 'body', parameters: [{ type: 'text', text: 'Músico Teste' }, { type: 'text', text: 'Culto' }, { type: 'text', text: 'quinta-feira, 26/11 às 19:00' }, { type: 'text', text: 'Vocal' }] },
-                        { type: 'button', sub_type: 'quick_reply', index: '0', parameters: [{ type: 'payload', payload: 'scale_confirm:' + scaleId }] },
-                        { type: 'button', sub_type: 'quick_reply', index: '1', parameters: [{ type: 'payload', payload: 'scale_decline:' + scaleId }] },
-                    ],
-                },
-            }],
-        });
+        vi.stubEnv('OMNI_SCALE_REPERTOIRE_TEMPLATE', '');
+        const { response, sends, updates } = await runSend();
+        expect(response.status).toBe(503);
+        expect(sends).toHaveLength(0);
+        expect(updates).toHaveLength(0);
     });
     it('inclui o repertório numerado em seu modelo com os dois botões', async () => {
         vi.stubEnv('OMNI_SCALE_TEMPLATE', 'louvorplay_confirmacao_escala');
@@ -138,31 +131,50 @@ describe('envio de escala pelo Omni', () => {
         const template = sends[0].body.content.attachments[0].template;
         expect(template.name).toBe('louvorplay_confirmacao_escala_v2');
         expect(template.components[0].parameters.at(-1).text)
-            .toBe('1. Tu és Santo (Ronaldo Bezerra) • 2. Ousado Amor (Isaías Saad)');
+            .toBe('1. Tu és Santo • 2. Ousado Amor');
         expect(template.components.slice(1).map(button => button.parameters[0].payload))
             .toEqual(['scale_confirm:' + scaleId, 'scale_decline:' + scaleId]);
     });
 
-    it('mantém a lista inteira em partes quando ela é longa', async () => {
-        vi.stubEnv('OMNI_SCALE_REPERTOIRE_TEMPLATE', 'louvorplay_confirmacao_escala_v2');
-        vi.stubEnv('OMNI_REPERTOIRE_CONTINUATION_TEMPLATE', 'louvorplay_repertorio_continuacao');
-        const songs = Array.from({ length: 65 }, (_, index) => ({ song: {
-            title: 'Música número ' + (index + 1),
-            artist: 'Artista do repertório de teste',
+    it('envia dez títulos em uma única mensagem de Utilidade', async () => {
+        const songs = Array.from({ length: 10 }, (_, index) => ({ song: {
+            title: 'Música número ' + (index + 1) + ' da escala de domingo',
+            artist: 'Nome comprido de um artista que não entra no convite'.repeat(3),
         } }));
         const { response, sends } = await runSend({ songs });
         expect(response.status).toBe(200);
-        expect(sends.length).toBeGreaterThan(1);
-        const templates = sends.map(send => send.body.content.attachments[0].template);
-        expect(templates.slice(1).every(template => template.name === 'louvorplay_repertorio_continuacao')).toBe(true);
-        expect(templates.map(template => template.components[0].parameters.at(-1).text).join(' • '))
-            .toBe(songs.map(({ song }, index) => (index + 1) + '. ' + song.title + ' (' + song.artist + ')').join(' • '));
+        expect(sends).toHaveLength(1);
+        const template = sends[0].body.content.attachments[0].template;
+        expect(template.name).toBe('louvorplay_confirmacao_escala_v2');
+        expect(template.components[0].parameters.at(-1).text)
+            .toBe(songs.map(({ song }, index) => (index + 1) + '. ' + song.title).join(' • '));
+    });
+
+    it.each([false, true])('envia um resumo se os títulos ultrapassarem o espaço, aviso=%s', async change => {
+        vi.stubEnv('OMNI_SCALE_TEMPLATE', 'louvorplay_confirmacao_escala');
+        vi.stubEnv('OMNI_SETLIST_UPDATE_TEMPLATE', 'louvorplay_setlist_alterada');
+        vi.stubEnv('OMNI_REPERTOIRE_CONTINUATION_TEMPLATE', 'louvorplay_repertorio_continuacao');
+        const songs = Array.from({ length: 40 }, (_, index) => ({ song: {
+            title: 'Música número ' + (index + 1) + ' da escala de domingo',
+        } }));
+        const { response, sends } = await runSend({ songs, change });
+        expect(response.status).toBe(200);
+        expect(sends).toHaveLength(1);
+        const template = sends[0].body.content.attachments[0].template;
+        expect(template.name).toBe(change ? 'louvorplay_setlist_alterada' : 'louvorplay_confirmacao_escala_v2');
+        const parameters = template.components[0].parameters;
+        const repertoire = parameters.at(-1).text;
+        const shown = repertoire.split(' • ').slice(0, -1);
+        expect(repertoire).toMatch(/no LouvorPlay\.$/);
+        expect(shown.length).toBeGreaterThan(0);
+        expect(shown).toEqual(songs.slice(0, shown.length).map(({ song }, index) => (index + 1) + '. ' + song.title));
+        expect(parameters.reduce((length, parameter) => length + parameter.text.length, 240)).toBeLessThanOrEqual(1024);
     });
 
     it('avisa os confirmados com um modelo sem botões e registra a revisão', async () => {
         vi.stubEnv('OMNI_SETLIST_UPDATE_TEMPLATE', 'louvorplay_setlist_alterada');
         const { response, sends, updates } = await runSend({ change: true, songs: [
-            { song: { title: 'Música nova' } },
+            { song: { title: 'Música nova', artist: 'Artista que não deve aparecer' } },
         ] });
         expect(response.status).toBe(200);
         expect(sends).toHaveLength(1);

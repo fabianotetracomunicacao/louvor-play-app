@@ -58,9 +58,9 @@ function templateContent(name, values, buttons = []) {
                 language: { policy: 'deterministic', code: process.env.OMNI_SCALE_TEMPLATE_LANGUAGE || 'pt_BR' },
                 components: [
                     { type: 'body', parameters: values.map(text => ({ type: 'text', text })) },
-                    ...buttons.map((button, index) => ({
+                    ...buttons.map((payload, index) => ({
                         type: 'button', sub_type: 'quick_reply', index: String(index),
-                        parameters: [{ type: 'payload', payload: button.id }],
+                        parameters: [{ type: 'payload', payload }],
                     })),
                 ],
             },
@@ -73,97 +73,58 @@ async function loadSongs(supabase, setlistId) {
     const pageSize = 200;
     for (let offset = 0; ; offset += pageSize) {
         const { data, error } = await supabase.from('setlist_items')
-            .select('song:songs(title,artist)').eq('setlist_id', setlistId)
+            .select('song:songs(title)').eq('setlist_id', setlistId)
             .not('song_id', 'is', null).order('position').order('id')
             .range(offset, offset + pageSize - 1);
         if (error) throw error;
         for (const { song } of data) {
             const title = templateText(song?.title || '');
             if (!title) continue;
-            const artist = templateText(song.artist || '');
-            songs.push((songs.length + 1) + '. ' + title + (artist ? ' (' + artist + ')' : ''));
+            songs.push((songs.length + 1) + '. ' + title);
         }
         if (data.length < pageSize) return songs;
     }
 }
 
-function repertoireParts(songs, limit) {
-    if (!songs.length) return ['Nenhuma música cadastrada.'];
+function repertoireText(songs, limit) {
+    if (!songs.length) return 'Nenhuma música cadastrada.';
 
-    const parts = [];
-    let current = '';
+    const separator = ' • ';
+    const complete = songs.join(separator);
+    if (complete.length <= limit) return complete;
+
+    const suffix = separator + 'Veja o repertório completo no LouvorPlay.';
+    const available = limit - suffix.length;
+    const visible = [];
+    let length = 0;
     for (const song of songs) {
-        const next = current ? current + ' • ' + song : song;
-        if (next.length <= limit) {
-            current = next;
-            continue;
-        }
-        if (current) parts.push(current);
-        let entry = song;
-        while (entry.length > limit) {
-            let cut = limit;
-            if (/[\uD800-\uDBFF]/.test(entry[cut - 1])) cut--;
-            parts.push(entry.slice(0, cut));
-            entry = entry.slice(cut);
-        }
-        current = entry;
+        const nextLength = length + song.length + (visible.length ? separator.length : 0);
+        if (nextLength > available) break;
+        visible.push(song);
+        length = nextLength;
     }
-    if (current) parts.push(current);
-    return parts;
+    if (!visible.length) {
+        const first = songs[0].slice(0, available - 1).replace(/[\uD800-\uDBFF]$/, '').trimEnd();
+        visible.push(first + '…');
+    }
+    return visible.join(separator) + suffix;
 }
 
-function repertoireMessages(name, values, setlist, songs, buttons) {
+function repertoireMessage(name, values, songs, buttons) {
     // Leave room for the fixed, approved text and each personalized field.
     const limit = 1024 - 240 - values.reduce((size, value) => size + value.length, 0);
-    const [first, ...remaining] = repertoireParts(songs, limit);
-    const continuation = process.env.OMNI_REPERTOIRE_CONTINUATION_TEMPLATE;
-    if (remaining.length && !continuation) return null;
-
-    return [
-        templateContent(name, [...values, first], buttons),
-        ...remaining.map((part, index) =>
-            templateContent(continuation, [...eventDetails(setlist), (index + 2) + '/' + (remaining.length + 1), part])),
-    ];
+    return templateContent(name, [...values, repertoireText(songs, limit)], buttons);
 }
 
-function inviteMessages(scale, musician, setlist, songs) {
+function inviteMessage(template, scale, musician, setlist, songs) {
     const values = [musicianName(musician), ...eventDetails(setlist), templateText(scale.role || '').slice(0, 120) || 'Músico(a)'];
     const buttons = [
-        { id: 'scale_confirm:' + scale.id, title: 'Confirmar presença' },
-        { id: 'scale_decline:' + scale.id, title: 'Não poderei tocar' },
+        'scale_confirm:' + scale.id,
+        'scale_decline:' + scale.id,
     ];
-
-    if (process.env.OMNI_SCALE_REPERTOIRE_TEMPLATE) {
-        const messages = repertoireMessages(process.env.OMNI_SCALE_REPERTOIRE_TEMPLATE, values, setlist, songs, buttons);
-        if (messages) return messages;
-    }
-    if (process.env.OMNI_SCALE_TEMPLATE) {
-        return [templateContent(process.env.OMNI_SCALE_TEMPLATE, values, buttons)];
-    }
-
-    const [name, title, date, role] = values;
-    const intro = '🎵 *LouvorPlay - Confirmação de escala*\n\nOlá, *' + name + '*! Você foi escalado para:\n' +
-        '📌 ' + title + '\n📅 ' + date + '\n🎸 ' + role;
-    const instructions = '\n\nToque em uma opção abaixo ou cite esta mensagem e responda 1 para confirmar ou 2 para recusar.';
-    const repertoire = songs.length ? '\n\n🎶 *Repertório:*\n' + songs.join('\n') : '';
-    const maxRepertoire = 1024 - intro.length - instructions.length;
-    return [{
-        type: 'INTERACTIVE_BUTTON',
-        body: { message: intro + repertoire.slice(0, maxRepertoire) + instructions },
-        attachments: buttons,
-    }];
+    return repertoireMessage(template, values, songs, buttons);
 }
 
-async function sendRemainingParts(phone, messages) {
-    for (const content of messages) {
-        const result = await sendOmniMessage(phone, content);
-        if (!result.messageId) {
-            console.warn('[omni send] Repertoire continuation not accepted', result.error);
-            return false;
-        }
-    }
-    return true;
-}
 async function claimSend(supabase, id, status, column) {
     const claimedAt = new Date().toISOString();
     const { data, error } = await supabase.from('setlist_scales').update({ [column]: claimedAt })
@@ -183,8 +144,10 @@ async function sendInvite(supabase, scale, musician, setlist, respond) {
     if (!phone) return respond({ skipped: true, reason: 'missing_phone' });
     if (scale.status !== 'PENDING') return respond({ skipped: true, reason: 'already_answered' });
 
+    const template = process.env.OMNI_SCALE_REPERTOIRE_TEMPLATE;
+    if (!template) return respond({ error: 'repertoire_template_not_configured' }, 503);
     const songs = await loadSongs(supabase, scale.setlist_id);
-    const [message, ...remaining] = inviteMessages(scale, musician, setlist, songs);
+    const message = inviteMessage(template, scale, musician, setlist, songs);
 
     const claimColumn = 'whatsapp_omni_invite_claimed_at';
     const claim = await claimSend(supabase, scale.id, 'PENDING', claimColumn);
@@ -205,8 +168,6 @@ async function sendInvite(supabase, scale, musician, setlist, respond) {
     const { error: statusError } = await supabase.from('setlist_scales')
         .update({ whatsapp_status: 'SENT' }).eq('id', scale.id).eq('status', 'PENDING');
     if (statusError) throw statusError;
-    const repertoireComplete = await sendRemainingParts(phone, remaining);
-    if (!repertoireComplete) return respond({ success: true, partial: true });
     return respond({ success: true });
 }
 
@@ -259,8 +220,7 @@ async function sendRepertoireUpdate(supabase, setlist, revision, respond) {
             const phone = normalizePhone(musician?.whatsapp) || normalizePhone(musician?.phone);
             if (!phone) return 'skipped';
 
-            const messages = repertoireMessages(template, [musicianName(musician), ...eventDetails(setlist)], setlist, songs);
-            if (!messages) return 'failed';
+            const message = repertoireMessage(template, [musicianName(musician), ...eventDetails(setlist)], songs);
 
             const column = 'whatsapp_omni_repertoire_revision';
             const claim = supabase.from('setlist_scales').update({ [column]: revision })
@@ -270,7 +230,6 @@ async function sendRepertoireUpdate(supabase, setlist, revision, respond) {
             if (claimError) throw claimError;
             if (!data) return 'skipped';
 
-            const [message, ...remaining] = messages;
             const result = await sendOmniMessage(phone, message);
             if (!result.messageId) {
                 if (result.retryable) {
@@ -281,7 +240,7 @@ async function sendRepertoireUpdate(supabase, setlist, revision, respond) {
                 console.warn('[omni send] Setlist update not accepted', result.error);
                 return 'failed';
             }
-            return await sendRemainingParts(phone, remaining) ? 'sent' : 'failed';
+            return 'sent';
         }));
         for (const outcome of outcomes) {
             if (outcome.status === 'rejected' || outcome.value === 'failed') failures++;
